@@ -58,6 +58,8 @@ public class MainActivity extends Activity {
         float fov, tilt, focal, cx, cy, radius; boolean mirror;
         // Ground guide lines: camera height and lens pitch below the horizon (metres / degrees), half car width.
         float height, lensPitch, halfWidth;
+        boolean guides = true;   // draw the ground guide lines
+        boolean wide;            // wider field of view, picture bent so it fills the frame
         View2(float fov, float tilt, float focal, float cx, float cy, float radius, boolean mirror,
               float height, float lensPitch, float halfWidth) {
             this.fov = fov; this.tilt = tilt; this.focal = focal; this.cx = cx; this.cy = cy;
@@ -67,12 +69,12 @@ public class MainActivity extends Activity {
     }
 
     // The lens axis sits about 26 deg below the horizon (measured from the horizon in the raw rear frame).
-    private final View2[] views = {
-        new View2(100, 8, 353, 630, 350, 600, true, 0.65f, 26, 0.89f),   // front
-        new View2(100, 8, 353, 630, 350, 600, true, 0.90f, 26, 0.89f),   // rear
-    };
-    private volatile boolean guides = true;
-    private volatile boolean wide;   // wider field of view (shows more of the sides)
+    private final View2[] views = { defaults(0), defaults(1) };
+
+    private static View2 defaults(int i) {
+        return i == 0 ? new View2(100, 8, 353, 630, 350, 600, true, 0.65f, 26, 0.89f)    // front
+                      : new View2(100, 8, 353, 630, 350, 600, true, 0.90f, 26, 0.89f);   // rear
+    }
     private volatile int debug;
     private int current = 1;   // 0 front, 1 rear
     private Mode mode = Mode.MANUAL;
@@ -99,8 +101,6 @@ public class MainActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
         prefs = getSharedPreferences("cfg", MODE_PRIVATE);
         if (prefs.getInt("ver", 0) < 3) prefs.edit().clear().putInt("ver", 3).apply();   // v2 changed the default tilt
-        guides = prefs.getBoolean("guides", true);
-        wide = prefs.getBoolean("wide", false);
         for (int i = 0; i < 2; i++) load(i);
         applyTuningExtras(getIntent());
 
@@ -134,9 +134,10 @@ public class MainActivity extends Activity {
         // Settings card, hidden until "Ajustes" is pressed.
         settings = new SettingsPanel(this, new SettingsPanel.Host() {
             public View2 view() { return views[current]; }
-            public String viewName() { return current == 0 ? "Delantera" : "Trasera"; }
-            public boolean guides() { return guides; }
-            public void setGuides(boolean on) { guides = on; prefs.edit().putBoolean("guides", on).apply(); }
+            public int viewIndex() { return current; }
+            public void selectView(int index) { manualView(index); }
+            public boolean guides() { return views[current].guides; }
+            public void setGuides(boolean on) { views[current].guides = on; }
             public void changed() { MainActivity.this.changed(); }
             public void close() { settings.setVisibility(View.GONE); }
         });
@@ -159,10 +160,15 @@ public class MainActivity extends Activity {
         keepButton.setVisibility(View.GONE);
         bar.addView(sideButton(keepButton));
         wideButton = new SideButton(this, SideButton.Icon.WIDE, SideButton.Tone.NEUTRAL, "Enfocado", new Runnable() {
-            public void run() { setWide(!wide); } });
+            public void run() { setWide(!views[current].wide); } });
         bar.addView(sideButton(wideButton));
-        bar.addView(sideButton(new SideButton(this, SideButton.Icon.SETTINGS, SideButton.Tone.NEUTRAL, "Ajustes",
-                new Runnable() { public void run() { toggleSettings(); } })));
+        // Settings is half as tall as it was with three buttons (a third of the bar -> a sixth).
+        SideButton settingsButton = new SideButton(this, SideButton.Icon.SETTINGS, SideButton.Tone.NEUTRAL, "Ajustes",
+                new Runnable() { public void run() { toggleSettings(); } });
+        LinearLayout.LayoutParams slp = sideParams();
+        slp.weight = 0.4f;
+        settingsButton.setLayoutParams(slp);
+        bar.addView(settingsButton);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
@@ -269,6 +275,17 @@ public class MainActivity extends Activity {
 
     private void applyTuningExtras(Intent in) {
         debug = in.getIntExtra("debug", 0);
+        String reset = in.getStringExtra("reset");   // "front", "rear" or "all": back to the built-in values
+        if (reset != null) {
+            for (int i = 0; i < 2; i++) {
+                if (!reset.equals("all") && !reset.equals(i == 0 ? "front" : "rear")) continue;
+                views[i] = defaults(i);
+                String k = i == 0 ? "front." : "rear.";
+                SharedPreferences.Editor e = prefs.edit();
+                for (String f : new String[]{"fov", "tilt", "lens", "cx", "cy", "mirror", "height", "pitch", "width", "guides", "wide"}) e.remove(k + f);
+                e.apply();
+            }
+        }
         String v = in.getStringExtra("view");
         int idx = v == null ? current : (v.equals("front") ? 0 : 1);
         View2 w = views[idx];
@@ -297,6 +314,8 @@ public class MainActivity extends Activity {
         w.height = prefs.getFloat(k + "height", w.height);
         w.lensPitch = prefs.getFloat(k + "pitch", w.lensPitch);
         w.halfWidth = prefs.getFloat(k + "width", w.halfWidth);
+        w.guides = prefs.getBoolean(k + "guides", w.guides);
+        w.wide = prefs.getBoolean(k + "wide", w.wide);
     }
 
     private void save(int i) {
@@ -304,20 +323,20 @@ public class MainActivity extends Activity {
         String k = i == 0 ? "front." : "rear.";
         prefs.edit().putFloat(k + "fov", w.fov).putFloat(k + "tilt", w.tilt).putFloat(k + "lens", w.focal)
                 .putFloat(k + "cx", w.cx).putFloat(k + "cy", w.cy).putBoolean(k + "mirror", w.mirror)
-                .putFloat(k + "height", w.height).putFloat(k + "pitch", w.lensPitch).putFloat(k + "width", w.halfWidth).apply();
+                .putFloat(k + "height", w.height).putFloat(k + "pitch", w.lensPitch).putFloat(k + "width", w.halfWidth)
+                .putBoolean(k + "guides", w.guides).putBoolean(k + "wide", w.wide).apply();
     }
 
     private void changed() {
         save(current);
         viewLabel.setText(current == 0 ? "Delantera" : "Trasera");
-        wideButton.setLabel(wide ? "Amplio" : "Enfocado");
-        wideButton.setActive(wide);
+        wideButton.setLabel(views[current].wide ? "Amplio" : "Enfocado");
+        wideButton.setActive(views[current].wide);
         if (settings.getVisibility() == View.VISIBLE) settings.refresh();
     }
 
     private void setWide(boolean on) {
-        wide = on;
-        prefs.edit().putBoolean("wide", on).apply();
+        views[current].wide = on;
         changed();
     }
 
@@ -328,7 +347,7 @@ public class MainActivity extends Activity {
     }
 
     /** Field of view in use: the tuned one, or 35 degrees wider in wide mode. */
-    private float fovOf(View2 v) { return wide ? Math.min(v.fov + 35, 150) : v.fov; }
+    private float fovOf(View2 v) { return v.wide ? Math.min(v.fov + 35, 150) : v.fov; }
 
     // --- camera --------------------------------------------------------------------------------
 
@@ -390,12 +409,16 @@ public class MainActivity extends Activity {
           + "precision highp float;\n"
           + "uniform samplerExternalOES uTex; uniform mat4 uTexMatrix;\n"
           + "uniform vec2 uTexSize, uTileOrigin, uCenter;\n"
-          + "uniform float uF, uTanHalf, uAspect, uTilt, uMirror, uRadius, uDebug;\n"
+          + "uniform float uF, uTanHalf, uAspect, uTilt, uMirror, uRadius, uDebug, uBend;\n"
           + "varying vec2 vUv;\n"
           + "void main(){\n"
           + "  if (uDebug > 0.5) { vec2 q = vUv * 0.5 + 0.5; if (uDebug > 1.5) { gl_FragColor = texture2D(uTex, q); } else { vec4 t0 = uTexMatrix * vec4(q, 0.0, 1.0); gl_FragColor = texture2D(uTex, t0.xy); } return; }\n"
           + "  vec2 p = vUv; if (uMirror > 0.5) p.x = -p.x;\n"
           + "  vec3 ray = normalize(vec3(p.x * uTanHalf, p.y * uTanHalf / uAspect, 1.0));\n"
+          + "  if (uBend > 0.5) {\n"                              // wide mode: angles map linearly to the screen, no black corners
+          + "    float h = atan(uTanHalf); float az = p.x * h, el = p.y * h / uAspect;\n"
+          + "    ray = vec3(sin(az) * cos(el), sin(el), cos(az) * cos(el));\n"
+          + "  }\n"
           + "  float c = cos(uTilt), s = sin(uTilt);\n"          // tilt > 0 looks up from the lens axis
           + "  ray = vec3(ray.x, c * ray.y + s * ray.z, -s * ray.y + c * ray.z);\n"
           + "  float theta = acos(clamp(ray.z, -1.0, 1.0));\n"
@@ -428,7 +451,7 @@ public class MainActivity extends Activity {
         private int lineVertices;
 
         private int program, texId;
-        private int uDebug, uTexMatrix, uTexSize, uTileOrigin, uCenter, uF, uTanHalf, uAspect, uTilt, uMirror, uRadius;
+        private int uBend, uDebug, uTexMatrix, uTexSize, uTileOrigin, uCenter, uF, uTanHalf, uAspect, uTilt, uMirror, uRadius;
         private SurfaceTexture st;
         private final float[] matrix = new float[16];
         private float aspect = 16f / 9f;
@@ -450,6 +473,7 @@ public class MainActivity extends Activity {
             uMirror = GLES20.glGetUniformLocation(program, "uMirror");
             uRadius = GLES20.glGetUniformLocation(program, "uRadius");
             uDebug = GLES20.glGetUniformLocation(program, "uDebug");
+            uBend = GLES20.glGetUniformLocation(program, "uBend");
 
             int[] t = new int[1];
             GLES20.glGenTextures(1, t, 0);
@@ -491,11 +515,12 @@ public class MainActivity extends Activity {
             GLES20.glUniform1f(uMirror, v.mirror ? 1f : 0f);
             GLES20.glUniform1f(uRadius, v.radius);
             GLES20.glUniform1f(uDebug, debug);
+            GLES20.glUniform1f(uBend, v.wide ? 1f : 0f);
             int pos = GLES20.glGetAttribLocation(program, "aPos");
             GLES20.glEnableVertexAttribArray(pos);
             GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 8, quad);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            if (guides && debug == 0) drawGuides(v);
+            if (v.guides && debug == 0) drawGuides(v);
             drawCornerMask();
         }
 
@@ -519,12 +544,12 @@ public class MainActivity extends Activity {
         private void drawGuides(View2 v) {
             lineVertices = 0;
             final float w = v.halfWidth;
-            final float zStart = 0.3f, zEnd = 4.5f;
+            final float zStart = 0.5f, zEnd = 4.5f;
             final int steps = 24;
             for (int i = 0; i < steps; i++) {
                 float za = zStart + (zEnd - zStart) * i / steps, zb = zStart + (zEnd - zStart) * (i + 1) / steps;
                 float fade = 1f - 0.7f * i / steps;                       // lane fades out with distance
-                quad(v, -w, w, za, zb, 0.20f * fade);                       // lane
+                quad(v, -w, w, za, zb, 0.26f * fade);                       // lane
                 for (int side = -1; side <= 1; side += 2) {
                     quad(v, side * w - 0.10f, side * w + 0.10f, za, zb, 0.28f);   // glow
                     quad(v, side * w - 0.045f, side * w + 0.045f, za, zb, 0.95f); // core
@@ -532,8 +557,7 @@ public class MainActivity extends Activity {
             }
             final float[] ticks = {1f, 2f, 3f};
             for (float z : ticks) quad(v, -w * 0.55f, w * 0.55f, z - 0.025f, z + 0.025f, 0.8f);
-            quad(v, -w, w, zStart - 0.04f, zStart + 0.04f, 0.95f);          // nearest edge
-
+            
             lineBuf.clear();
             lineBuf.put(lineData, 0, lineVertices * 6).position(0);
             GLES20.glEnable(GLES20.GL_BLEND);
@@ -574,7 +598,7 @@ public class MainActivity extends Activity {
         private final float[] RED = {0.95f, 0.545f, 0.51f}, AMBER = {0.99f, 0.84f, 0.39f}, GREEN = {0.51f, 0.79f, 0.585f};
 
         private float[] color(float z, float alpha) {
-            float k = Math.max(0f, Math.min(1f, (z - 0.3f) / 3.2f));
+            float k = Math.max(0f, Math.min(1f, (z - 0.5f) / 3.0f));
             float[] a = k < 0.5f ? RED : AMBER, b = k < 0.5f ? AMBER : GREEN;
             float t = k < 0.5f ? k * 2 : (k - 0.5f) * 2;
             return new float[]{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, alpha};
@@ -586,9 +610,16 @@ public class MainActivity extends Activity {
             double yc = -v.height * Math.cos(pitch) + z * Math.sin(pitch);
             double zc = v.height * Math.sin(pitch) + z * Math.cos(pitch);
             if (zc < 0.05) return false;
-            double th = Math.tan(Math.toRadians(fovOf(v) / 2));
-            out[0] = (float) (x / (zc * th));
-            out[1] = (float) (yc / (zc * th / aspect));
+            double half = Math.toRadians(fovOf(v) / 2);
+            if (v.wide) {   // same angle-linear mapping as the shader
+                double rho = Math.sqrt(x * x + yc * yc + zc * zc);
+                out[0] = (float) (Math.atan2(x, zc) / half);
+                out[1] = (float) (Math.asin(yc / rho) / (half / aspect));
+            } else {
+                double th = Math.tan(half);
+                out[0] = (float) (x / (zc * th));
+                out[1] = (float) (yc / (zc * th / aspect));
+            }
             return true;
         }
 

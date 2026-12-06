@@ -19,7 +19,8 @@ import java.util.List;
 final class SettingsPanel extends FrameLayout {
     interface Host {
         MainActivity.View2 view();
-        String viewName();
+        int viewIndex();                 // 0 front, 1 rear
+        void selectView(int index);
         boolean guides();
         void setGuides(boolean on);
         void changed();
@@ -31,6 +32,7 @@ final class SettingsPanel extends FrameLayout {
     private final Host host;
     private final float density;
     private final TextView title;
+    private final TextView[] segments = new TextView[2];
     private final List<Runnable> refreshers = new ArrayList<>();
 
     SettingsPanel(Context c, Host host) {
@@ -53,6 +55,27 @@ final class SettingsPanel extends FrameLayout {
         close.setOnClickListener(new OnClickListener() { @Override public void onClick(View v) { SettingsPanel.this.host.close(); } });
         header.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
         column.addView(header);
+
+        // Which camera the settings below apply to; also switches the picture so the change is visible.
+        LinearLayout seg = new LinearLayout(c);
+        seg.setBackground(round(ROW, 24));
+        seg.setPadding(dp(4), dp(4), dp(4), dp(4));
+        String[] names = {"Delantera", "Trasera"};
+        for (int i = 0; i < 2; i++) {
+            final int index = i;
+            TextView t = new TextView(c);
+            t.setText(names[i]);
+            t.setTextSize(17);
+            t.setGravity(Gravity.CENTER);
+            t.setOnClickListener(new OnClickListener() {
+                @Override public void onClick(View v) { host.selectView(index); refresh(); }
+            });
+            segments[i] = t;
+            seg.addView(t, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        }
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(-1, -2);
+        segLp.topMargin = dp(8);
+        column.addView(seg, segLp);
 
         column.addView(switchRow("Líneas de guía", new Toggle() {
             public boolean get() { return host.guides(); }
@@ -95,8 +118,14 @@ final class SettingsPanel extends FrameLayout {
 
     /** Re-reads every value; call when the panel opens or the camera being edited changes. */
     void refresh() {
-        title.setText("Ajustes · " + host.viewName());
+        title.setText("Ajustes");
+        for (int i = 0; i < 2; i++) styleSegment(segments[i], host.viewIndex() == i);
         for (Runnable r : refreshers) r.run();
+    }
+
+    private void styleSegment(TextView t, boolean selected) {
+        t.setBackground(selected ? round(PRIMARY, 20) : null);
+        t.setTextColor(selected ? 0xFF062E6F : TEXT);
     }
 
     private interface Value { String text(); void step(int direction); }
