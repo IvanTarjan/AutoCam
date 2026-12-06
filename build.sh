@@ -6,7 +6,8 @@ sdk=~/Library/Android/sdk
 bt=$sdk/build-tools/35.0.0
 jar=$sdk/platforms/android-35/android.jar
 rm -rf out && mkdir -p out/classes
-$bt/aapt2 link -o out/base.apk -I $jar --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 29
+$bt/aapt2 compile --dir res -o out/res.zip
+$bt/aapt2 link -o out/base.apk -I $jar --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 29 out/res.zip
 javac -source 8 -target 8 -cp $jar -d out/classes src/org/headunit/camview/*.java 2>&1 | grep -v "^Note\|warning" || true
 d8 --lib $jar --min-api 26 --output out out/classes/org/headunit/camview/*.class
 (cd out && cp base.apk unsigned.apk && zip -q unsigned.apk classes.dex)

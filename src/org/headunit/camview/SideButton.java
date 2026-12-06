@@ -30,6 +30,7 @@ final class SideButton extends View {
         this.icon = icon;
         this.tone = tone;
         this.label = label;
+        setContentDescription(label);
         stroke.setStyle(Paint.Style.STROKE);
         stroke.setStrokeCap(Paint.Cap.ROUND);
         stroke.setStrokeJoin(Paint.Join.ROUND);
@@ -40,7 +41,7 @@ final class SideButton extends View {
 
     void setIcon(Icon i) { if (i != icon) { icon = i; invalidate(); } }
 
-    void setLabel(String s) { if (!s.equals(label)) { label = s; invalidate(); } }
+    void setLabel(String s) { if (!s.equals(label)) { label = s; setContentDescription(s.replace('\n', ' ')); } }
 
     /** Toggle buttons show a highlighted (primary tonal) fill while on. */
     void setActive(boolean on) { if (on != active) { active = on; invalidate(); } }
@@ -66,18 +67,10 @@ final class SideButton extends View {
         float radius = w * 0.28f;
         cv.drawRoundRect(rect, radius, radius, fill);
 
-        // Short buttons (settings while "Mantener" is showing) stack the icon and label more tightly.
-        boolean compact = h < w * 1.1f;
-        float iconSize = compact ? h * 0.36f : w * 0.36f;
-        float cx = w / 2, cy = compact ? h * 0.37f : h / 2 - w * 0.08f;
-        stroke.setColor(fg);
+        // Icon only, centred (the label is kept as the accessibility description).
+        float iconSize = Math.min(w * 0.46f, h * 0.55f);
         fill.setColor(fg);
-        drawIcon(cv, cx, cy, iconSize / 2);
-
-        text.setColor(fg);
-        text.setTextSize(w * (compact ? 0.16f : 0.19f));
-        float y = compact ? h * 0.86f : cy + iconSize / 2 + w * 0.26f;
-        for (String line : label.split("\n")) { cv.drawText(line, cx, y, text); y += w * 0.23f; }
+        drawIcon(cv, w / 2, h / 2, iconSize / 2);
     }
 
     // Material icons (24x24 viewport), filled.
