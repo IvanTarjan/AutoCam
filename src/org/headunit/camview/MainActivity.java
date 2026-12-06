@@ -445,7 +445,7 @@ public class MainActivity extends Activity {
 
         private int maskProgram, viewW, viewH;
         private int lineProgram;
-        private final float[] lineData = new float[6 * 6 * 400];
+        private final float[] lineData = new float[6 * 3000];
         private final FloatBuffer lineBuf = ByteBuffer.allocateDirect(lineData.length * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer();
         private int lineVertices;
@@ -538,26 +538,22 @@ public class MainActivity extends Activity {
         }
 
         /**
-         * Ground guide in the Android Auto style: a translucent lane between two soft glowing lines,
-         * short distance ticks at 1, 2 and 3 m, colours from a soft red (near) through amber to green (far).
+         * Ground guide in the Android Auto style: a row of short rounded-end segments along each side of the car,
+         * each one a single solid colour (soft red near, amber, green far), plus a few rounded distance ticks.
          */
         private void drawGuides(View2 v) {
             lineVertices = 0;
             final float w = v.halfWidth;
             final float zStart = 0.5f, zEnd = 4.5f;
-            final int steps = 24;
-            for (int i = 0; i < steps; i++) {
-                float za = zStart + (zEnd - zStart) * i / steps, zb = zStart + (zEnd - zStart) * (i + 1) / steps;
-                float fade = 1f - 0.7f * i / steps;                       // lane fades out with distance
-                quad(v, -w, w, za, zb, 0.26f * fade);                       // lane
-                for (int side = -1; side <= 1; side += 2) {
-                    quad(v, side * w - 0.10f, side * w + 0.10f, za, zb, 0.28f);   // glow
-                    quad(v, side * w - 0.045f, side * w + 0.045f, za, zb, 0.95f); // core
-                }
+            final int segments = 14;
+            final float pitch = (zEnd - zStart) / segments;
+            for (int i = 0; i < segments; i++) {
+                float za = zStart + pitch * i + 0.06f, zb = zStart + pitch * (i + 1) - 0.06f;
+                float[] c = color((za + zb) / 2);
+                for (int side = -1; side <= 1; side += 2) capsule(v, side * w, za, side * w, zb, 0.09f, c);
             }
-            final float[] ticks = {1f, 2f, 3f};
-            for (float z : ticks) quad(v, -w * 0.55f, w * 0.55f, z - 0.025f, z + 0.025f, 0.8f);
-            
+            for (float z : new float[]{1f, 2f, 3f}) capsule(v, -w * 0.45f, z, w * 0.45f, z, 0.07f, color(z));
+
             lineBuf.clear();
             lineBuf.put(lineData, 0, lineVertices * 6).position(0);
             GLES20.glEnable(GLES20.GL_BLEND);
@@ -577,13 +573,38 @@ public class MainActivity extends Activity {
             GLES20.glDisable(GLES20.GL_BLEND);
         }
 
-        /** Adds a ground rectangle x0..x1 (metres, right positive), z0..z1 (metres ahead of the camera). */
-        private void quad(View2 v, float x0, float x1, float z0, float z1, float alpha) {
-            float[] a = new float[2], b = new float[2], c = new float[2], d = new float[2];
-            if (!project(v, x0, z0, a) || !project(v, x1, z0, b) || !project(v, x1, z1, c) || !project(v, x0, z1, d)) return;
-            float[] near = color(z0, alpha), far = color(z1, alpha);
-            vertex(a, near); vertex(b, near); vertex(c, far);
-            vertex(a, near); vertex(c, far); vertex(d, far);
+        /** Rounded-end line between two ground points, width in metres, drawn in one solid colour. */
+        private void capsule(View2 v, float x0, float z0, float x1, float z1, float width, float[] rgba) {
+            float[] a = new float[2], b = new float[2], wa = new float[2], wb = new float[2];
+            if (!project(v, x0, z0, a) || !project(v, x1, z1, b)
+                || !project(v, x0 + width / 2, z0, wa) || !project(v, x1 + width / 2, z1, wb)) return;
+            // Work in screen space with square units so the end caps are round.
+            float ax = a[0] * aspect, ay = a[1], bx = b[0] * aspect, by = b[1];
+            float ra = Math.abs(wa[0] - a[0]) * aspect, rb = Math.abs(wb[0] - b[0]) * aspect;
+            float dx = bx - ax, dy = by - ay, len = (float) Math.sqrt(dx * dx + dy * dy);
+            if (len < 1e-6f) return;
+            float nx = -dy / len, ny = dx / len;
+            float[][] q = {{ax + nx * ra, ay + ny * ra}, {ax - nx * ra, ay - ny * ra},
+                           {bx - nx * rb, by - ny * rb}, {bx + nx * rb, by + ny * rb}};
+            tri(q[0], q[1], q[2], rgba); tri(q[0], q[2], q[3], rgba);
+            disc(ax, ay, ra, rgba);
+            disc(bx, by, rb, rgba);
+        }
+
+        private void disc(float cx, float cy, float r, float[] rgba) {
+            final int n = 14;
+            for (int i = 0; i < n; i++) {
+                double t0 = 2 * Math.PI * i / n, t1 = 2 * Math.PI * (i + 1) / n;
+                tri(new float[]{cx, cy}, new float[]{cx + r * (float) Math.cos(t0), cy + r * (float) Math.sin(t0)},
+                    new float[]{cx + r * (float) Math.cos(t1), cy + r * (float) Math.sin(t1)}, rgba);
+            }
+        }
+
+        /** One triangle given in square screen units (x already multiplied by the aspect ratio). */
+        private void tri(float[] p, float[] q, float[] r, float[] rgba) {
+            vertex(new float[]{p[0] / aspect, p[1]}, rgba);
+            vertex(new float[]{q[0] / aspect, q[1]}, rgba);
+            vertex(new float[]{r[0] / aspect, r[1]}, rgba);
         }
 
         private void vertex(float[] p, float[] rgba) {
@@ -597,11 +618,11 @@ public class MainActivity extends Activity {
         // Material "you are close / careful / clear" colours: #F28B82, #FDD663, #81C995.
         private final float[] RED = {0.95f, 0.545f, 0.51f}, AMBER = {0.99f, 0.84f, 0.39f}, GREEN = {0.51f, 0.79f, 0.585f};
 
-        private float[] color(float z, float alpha) {
+        private float[] color(float z) {
             float k = Math.max(0f, Math.min(1f, (z - 0.5f) / 3.0f));
             float[] a = k < 0.5f ? RED : AMBER, b = k < 0.5f ? AMBER : GREEN;
             float t = k < 0.5f ? k * 2 : (k - 0.5f) * 2;
-            return new float[]{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, alpha};
+            return new float[]{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 1f};
         }
 
         /** Ground point -> screen (-1..1) for the flattened view; false if it is behind the camera. */
