@@ -556,31 +556,23 @@ public class MainActivity extends Activity {
 
             for (int i = 0; i < segments; i++) {
                 float za = zAtY(v, yStart + pitchY * i + (i == 0 ? 0 : halfGap));
-                float zb = zAtY(v, yStart + pitchY * (i + 1) - halfGap);
+                float zb = zAtY(v, yStart + pitchY * (i + 1) - (i == segments - 1 ? 0 : halfGap));   // the last one reaches the corner
                 float[] c = color((za + zb) / 2);
                 for (int side = -1; side <= 1; side += 2) {
                     float[] p0 = ground(v, side * w, za), p1 = ground(v, side * w, zb);
                     capsule(p0[0], p0[1], p1[0], p1[1], r, c);
                 }
             }
-            // Distance bars between every second pair of segments: rows of dashes separated by that same gap.
-            float segLen = 0;
-            {   float[] p0 = ground(v, w, zAtY(v, yStart + pitchY + halfGap)), p1 = ground(v, w, zAtY(v, yStart + pitchY * 2 - halfGap));
-                segLen = (float) Math.hypot(p1[0] - p0[0], p1[1] - p0[1]); }
+            // Distance bars between every second pair of segments, each one a single line kept one gap away from the
+            // side lines. The last (green) bar closes the lane: it runs corner to corner.
             for (int k = 2; k <= segments; k += 2) {
                 float z = zAtY(v, yStart + pitchY * k);
                 float[] c = color(z), l = ground(v, -w, z), rt = ground(v, w, z);
                 float full = (float) Math.hypot(rt[0] - l[0], rt[1] - l[1]);
                 float ux = (rt[0] - l[0]) / full, uy = (rt[1] - l[1]) / full;
-                l = new float[]{l[0] + ux * gap, l[1] + uy * gap};   // keep the same gap from the side lines
-                float width = full - 2 * gap;
-                if (width < 0) continue;
-                int n = Math.max(1, Math.round((width + gap) / (segLen + gap)));
-                float len = (width - (n - 1) * gap) / n;
-                for (int i = 0; i < n; i++) {
-                    float s0 = i * (len + gap), s1 = s0 + len;
-                    capsule(l[0] + ux * s0, l[1] + uy * s0, l[0] + ux * s1, l[1] + uy * s1, r, c);
-                }
+                float inset = k == segments ? 0 : gap;
+                if (full - 2 * inset <= 0) continue;
+                capsule(l[0] + ux * inset, l[1] + uy * inset, rt[0] - ux * inset, rt[1] - uy * inset, r, c);
             }
 
             lineBuf.clear();
