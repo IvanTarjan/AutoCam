@@ -1,0 +1,614 @@
+package org.headunit.camview;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.SurfaceTexture;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.opengl.GLES11Ext;
+import android.opengl.GLES20;
+import android.opengl.GLSurfaceView;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.HandlerThread;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.content.Intent;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.util.Collections;
+
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
+
+/**
+ * Front/rear camera viewer for the head unit. Camera 0 delivers a 2x2 mosaic of the four AHD inputs
+ * (front top-left, rear top-right); each tile is a ~190 degree fisheye that is flattened in a shader.
+ *
+ * Opened by ReverseService when the car goes into reverse: shows the rear camera, and once reverse
+ * ends shows the front camera for 10 seconds unless "Keep on" is pressed.
+ */
+public class MainActivity extends Activity {
+    private static final String TAG = "CamView";
+    private static final int BUF_W = 2560, BUF_H = 1440;   // mosaic size; each tile is 1280x720
+    private static final int FRONT_SECONDS = 10;
+
+    static volatile MainActivity instance;
+    /** True while the viewer is the visible, resumed activity. */
+    volatile boolean resumed;
+
+    private enum Mode { MANUAL, REAR_AUTO, FRONT_TIMER, FRONT_HOLD }
+
+    /** Per-view tuning, in tile pixels / degrees. */
+    static final class View2 {
+        float fov, tilt, focal, cx, cy, radius; boolean mirror;
+        // Ground guide lines: camera height and lens pitch below the horizon (metres / degrees), half car width.
+        float height, lensPitch, halfWidth;
+        View2(float fov, float tilt, float focal, float cx, float cy, float radius, boolean mirror,
+              float height, float lensPitch, float halfWidth) {
+            this.fov = fov; this.tilt = tilt; this.focal = focal; this.cx = cx; this.cy = cy;
+            this.radius = radius; this.mirror = mirror;
+            this.height = height; this.lensPitch = lensPitch; this.halfWidth = halfWidth;
+        }
+    }
+
+    // The lens axis sits about 26 deg below the horizon (measured from the horizon in the raw rear frame).
+    private final View2[] views = {
+        new View2(100, 8, 353, 630, 350, 600, true, 0.65f, 26, 0.89f),   // front
+        new View2(100, 8, 353, 630, 350, 600, true, 0.90f, 26, 0.89f),   // rear
+    };
+    private volatile boolean guides = true;
+    private volatile boolean wide;   // wider field of view (shows more of the sides)
+    private volatile int debug;
+    private int current = 1;   // 0 front, 1 rear
+    private Mode mode = Mode.MANUAL;
+    private int secondsLeft;
+
+    private SharedPreferences prefs;
+    private GLSurfaceView gl;
+    private SideButton keepButton, wideButton;
+    private SettingsPanel settings;
+    private TextView viewLabel;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private HandlerThread thread;
+    private Handler handler;
+    private CameraDevice camera;
+    private CameraCaptureSession session;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        instance = this;
+        Log.i(TAG, "onCreate");
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+        prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+        if (prefs.getInt("ver", 0) < 3) prefs.edit().clear().putInt("ver", 3).apply();   // v2 changed the default tilt
+        guides = prefs.getBoolean("guides", true);
+        wide = prefs.getBoolean("wide", false);
+        for (int i = 0; i < 2; i++) load(i);
+        applyTuningExtras(getIntent());
+
+        gl = new GLSurfaceView(this);
+        gl.setEGLContextClientVersion(2);
+        gl.setRenderer(new Renderer());
+        gl.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+
+        // Camera area (left) and a slim button bar (right, ~10% of the screen).
+        FrameLayout camArea = new FrameLayout(this);
+        camArea.addView(gl, new FrameLayout.LayoutParams(-1, -1));
+        gl.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {   // tap the picture: front <-> rear (or just close the settings)
+                if (settings.getVisibility() == View.VISIBLE) settings.setVisibility(View.GONE);
+                else manualView(1 - current);
+            }
+        });
+
+        viewLabel = new TextView(this);
+        viewLabel.setTextColor(0xFFE3E3E8);
+        viewLabel.setTextSize(15);
+        viewLabel.setPadding(dp(18), dp(8), dp(18), dp(8));
+        GradientDrawable chip = new GradientDrawable();
+        chip.setColor(0xB3202228);
+        chip.setCornerRadius(dp(20));
+        viewLabel.setBackground(chip);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        lp.topMargin = dp(14);
+        camArea.addView(viewLabel, lp);
+
+        // Settings card, hidden until "Ajustes" is pressed.
+        settings = new SettingsPanel(this, new SettingsPanel.Host() {
+            public View2 view() { return views[current]; }
+            public String viewName() { return current == 0 ? "Delantera" : "Trasera"; }
+            public boolean guides() { return guides; }
+            public void setGuides(boolean on) { guides = on; prefs.edit().putBoolean("guides", on).apply(); }
+            public void changed() { MainActivity.this.changed(); }
+            public void close() { settings.setVisibility(View.GONE); }
+        });
+        settings.setVisibility(View.GONE);
+        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
+                getResources().getDisplayMetrics().widthPixels * 46 / 100, -1, Gravity.END);
+        sp.setMargins(dp(12), dp(12), dp(12), dp(12));
+        camArea.addView(settings, sp);
+
+        // Button bar: only the buttons that apply fill its full height ("Mantener" only during the front countdown).
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setBackgroundColor(0xFF14161A);
+        int pad = dp(8);
+        bar.setPadding(pad, pad, pad, pad);
+        bar.addView(sideButton(new SideButton(this, SideButton.Icon.CLOSE, SideButton.Tone.DANGER, "Cerrar",
+                new Runnable() { public void run() { closeByUser(); } })));
+        keepButton = new SideButton(this, SideButton.Icon.KEEP, SideButton.Tone.NEUTRAL, "Mantener",
+                new Runnable() { public void run() { keepOn(); } });
+        keepButton.setVisibility(View.GONE);
+        bar.addView(sideButton(keepButton));
+        wideButton = new SideButton(this, SideButton.Icon.WIDE, SideButton.Tone.NEUTRAL, "Enfocado", new Runnable() {
+            public void run() { setWide(!wide); } });
+        bar.addView(sideButton(wideButton));
+        bar.addView(sideButton(new SideButton(this, SideButton.Icon.SETTINGS, SideButton.Tone.NEUTRAL, "Ajustes",
+                new Runnable() { public void run() { toggleSettings(); } })));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.HORIZONTAL);
+        root.setBackgroundColor(0xFF14161A);
+        LinearLayout.LayoutParams camParams = new LinearLayout.LayoutParams(0, -1, 1f);
+        camParams.setMargins(dp(8), dp(8), 0, dp(8));
+        root.addView(camArea, camParams);
+        int barWidth = getResources().getDisplayMetrics().widthPixels / 10;
+        root.addView(bar, new LinearLayout.LayoutParams(barWidth, -1));
+        setContentView(root);
+
+        handleIntent(getIntent());
+        startForegroundService(new Intent(this, ReverseService.class));
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (instance == this) instance = null;
+        ui.removeCallbacksAndMessages(null);
+        super.onDestroy();
+    }
+
+    private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
+
+    private SideButton sideButton(SideButton b) {
+        b.setLayoutParams(sideParams());
+        return b;
+    }
+
+    private LinearLayout.LayoutParams sideParams() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        lp.topMargin = dp(4);
+        lp.bottomMargin = dp(4);
+        return lp;
+    }
+
+    // --- state machine -------------------------------------------------------------------------
+
+    private void handleIntent(Intent intent) {
+        if (intent.getBooleanExtra("auto_reverse", false) || ReverseService.reversing) {
+            enter(Mode.REAR_AUTO);
+        } else {
+            String v = intent.getStringExtra("view");
+            if (v != null) current = v.equals("front") ? 0 : 1;
+            enter(Mode.MANUAL);
+        }
+    }
+
+    private void enter(Mode m) {
+        mode = m;
+        ui.removeCallbacks(tick);
+        switch (m) {
+            case REAR_AUTO: current = 1; break;
+            case FRONT_TIMER: current = 0; secondsLeft = FRONT_SECONDS; ui.postDelayed(tick, 1000); break;
+            case FRONT_HOLD: current = 0; break;
+            default: break;
+        }
+        keepButton.setVisibility(m == Mode.FRONT_TIMER ? View.VISIBLE : View.GONE);
+        refreshKeepLabel();
+        changed();
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (--secondsLeft <= 0) { finishAndRemoveTask(); return; }
+            refreshKeepLabel();
+            ui.postDelayed(this, 1000);
+        }
+    };
+
+    private void refreshKeepLabel() {
+        keepButton.setLabel("Mantener\n" + secondsLeft + " s");
+    }
+
+    /** Called by ReverseService on the main thread when reverse is engaged and the viewer is already visible. */
+    void reverseStarted() { enter(Mode.REAR_AUTO); }
+
+    /** Called by ReverseService on the main thread when the car leaves reverse. */
+    void reverseEnded() {
+        if (mode == Mode.REAR_AUTO) enter(Mode.FRONT_TIMER);
+    }
+
+    private void keepOn() { enter(Mode.FRONT_HOLD); }
+
+    private void closeByUser() {
+        if (ReverseService.reversing) ReverseService.closedByUser = true;
+        finishAndRemoveTask();
+    }
+
+    private void manualView(int view) {
+        if (mode != Mode.MANUAL) enter(Mode.FRONT_HOLD);   // taking over: no more automatic closing
+        current = view;
+        changed();
+    }
+
+    // --- tuning --------------------------------------------------------------------------------
+
+    private void applyTuningExtras(Intent in) {
+        debug = in.getIntExtra("debug", 0);
+        String v = in.getStringExtra("view");
+        int idx = v == null ? current : (v.equals("front") ? 0 : 1);
+        View2 w = views[idx];
+        boolean any = false;
+        if (in.hasExtra("fov")) { w.fov = Float.parseFloat(in.getStringExtra("fov")); any = true; }
+        if (in.hasExtra("tilt")) { w.tilt = Float.parseFloat(in.getStringExtra("tilt")); any = true; }
+        if (in.hasExtra("lens")) { w.focal = Float.parseFloat(in.getStringExtra("lens")); any = true; }
+        if (in.hasExtra("cx")) { w.cx = Float.parseFloat(in.getStringExtra("cx")); any = true; }
+        if (in.hasExtra("cy")) { w.cy = Float.parseFloat(in.getStringExtra("cy")); any = true; }
+        if (in.hasExtra("mirror")) { w.mirror = in.getStringExtra("mirror").equals("1"); any = true; }
+        if (in.hasExtra("height")) { w.height = Float.parseFloat(in.getStringExtra("height")); any = true; }
+        if (in.hasExtra("width")) { w.halfWidth = Float.parseFloat(in.getStringExtra("width")) / 2; any = true; }
+        if (in.hasExtra("pitch")) { w.lensPitch = Float.parseFloat(in.getStringExtra("pitch")); any = true; }
+        if (any) save(idx);
+    }
+
+    private void load(int i) {
+        View2 w = views[i];
+        String k = i == 0 ? "front." : "rear.";
+        w.fov = prefs.getFloat(k + "fov", w.fov);
+        w.tilt = prefs.getFloat(k + "tilt", w.tilt);
+        w.focal = prefs.getFloat(k + "lens", w.focal);
+        w.cx = prefs.getFloat(k + "cx", w.cx);
+        w.cy = prefs.getFloat(k + "cy", w.cy);
+        w.mirror = prefs.getBoolean(k + "mirror", w.mirror);
+        w.height = prefs.getFloat(k + "height", w.height);
+        w.lensPitch = prefs.getFloat(k + "pitch", w.lensPitch);
+        w.halfWidth = prefs.getFloat(k + "width", w.halfWidth);
+    }
+
+    private void save(int i) {
+        View2 w = views[i];
+        String k = i == 0 ? "front." : "rear.";
+        prefs.edit().putFloat(k + "fov", w.fov).putFloat(k + "tilt", w.tilt).putFloat(k + "lens", w.focal)
+                .putFloat(k + "cx", w.cx).putFloat(k + "cy", w.cy).putBoolean(k + "mirror", w.mirror)
+                .putFloat(k + "height", w.height).putFloat(k + "pitch", w.lensPitch).putFloat(k + "width", w.halfWidth).apply();
+    }
+
+    private void changed() {
+        save(current);
+        viewLabel.setText(current == 0 ? "Delantera" : "Trasera");
+        wideButton.setLabel(wide ? "Amplio" : "Enfocado");
+        wideButton.setActive(wide);
+        if (settings.getVisibility() == View.VISIBLE) settings.refresh();
+    }
+
+    private void setWide(boolean on) {
+        wide = on;
+        prefs.edit().putBoolean("wide", on).apply();
+        changed();
+    }
+
+    private void toggleSettings() {
+        boolean show = settings.getVisibility() != View.VISIBLE;
+        settings.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) settings.refresh();
+    }
+
+    /** Field of view in use: the tuned one, or 35 degrees wider in wide mode. */
+    private float fovOf(View2 v) { return wide ? Math.min(v.fov + 35, 150) : v.fov; }
+
+    // --- camera --------------------------------------------------------------------------------
+
+    @Override protected void onResume() { super.onResume(); resumed = true; gl.onResume(); }
+
+    @Override protected void onPause() {
+        resumed = false;
+        gl.onPause();
+        closeCamera();
+        super.onPause();
+    }
+
+    private void openCamera(final Surface surface) {
+        Log.i(TAG, "opening camera");
+        if (thread == null) {
+            thread = new HandlerThread("cam");
+            thread.start();
+            handler = new Handler(thread.getLooper());
+        }
+        try {
+            CameraManager m = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            m.openCamera("0", new CameraDevice.StateCallback() {
+                @Override public void onOpened(CameraDevice d) {
+                    Log.i(TAG, "camera opened");
+                    camera = d;
+                    try {
+                        final CaptureRequest.Builder b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                        b.addTarget(surface);
+                        d.createCaptureSession(Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
+                            @Override public void onConfigured(CameraCaptureSession s) {
+                                Log.i(TAG, "session configured");
+                                session = s;
+                                try { s.setRepeatingRequest(b.build(), null, handler); }
+                                catch (Exception e) { Log.e(TAG, "repeating", e); }
+                            }
+                            @Override public void onConfigureFailed(CameraCaptureSession s) { Log.e(TAG, "configure failed"); }
+                        }, handler);
+                    } catch (Exception e) { Log.e(TAG, "session", e); }
+                }
+                @Override public void onDisconnected(CameraDevice d) { d.close(); }
+                @Override public void onError(CameraDevice d, int error) { Log.e(TAG, "camera error " + error); d.close(); }
+            }, handler);
+        } catch (Exception e) {
+            Log.e(TAG, "open", e);
+        }
+    }
+
+    private void closeCamera() {
+        if (session != null) { session.close(); session = null; }
+        if (camera != null) { camera.close(); camera = null; }
+    }
+
+    private final class Renderer implements GLSurfaceView.Renderer {
+        private static final String VERT =
+            "attribute vec2 aPos; varying vec2 vUv;"
+          + "void main(){ vUv = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }";
+        private static final String FRAG =
+            "#extension GL_OES_EGL_image_external : require\n"
+          + "precision highp float;\n"
+          + "uniform samplerExternalOES uTex; uniform mat4 uTexMatrix;\n"
+          + "uniform vec2 uTexSize, uTileOrigin, uCenter;\n"
+          + "uniform float uF, uTanHalf, uAspect, uTilt, uMirror, uRadius, uDebug;\n"
+          + "varying vec2 vUv;\n"
+          + "void main(){\n"
+          + "  if (uDebug > 0.5) { vec2 q = vUv * 0.5 + 0.5; if (uDebug > 1.5) { gl_FragColor = texture2D(uTex, q); } else { vec4 t0 = uTexMatrix * vec4(q, 0.0, 1.0); gl_FragColor = texture2D(uTex, t0.xy); } return; }\n"
+          + "  vec2 p = vUv; if (uMirror > 0.5) p.x = -p.x;\n"
+          + "  vec3 ray = normalize(vec3(p.x * uTanHalf, p.y * uTanHalf / uAspect, 1.0));\n"
+          + "  float c = cos(uTilt), s = sin(uTilt);\n"          // tilt > 0 looks up from the lens axis
+          + "  ray = vec3(ray.x, c * ray.y + s * ray.z, -s * ray.y + c * ray.z);\n"
+          + "  float theta = acos(clamp(ray.z, -1.0, 1.0));\n"
+          + "  float r = uF * theta;\n"                          // equidistant fisheye
+          + "  if (r > uRadius) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+          + "  vec2 d = normalize(ray.xy + vec2(1e-6));\n"
+          + "  vec2 tp = uCenter + r * vec2(d.x, -d.y);\n"       // image y grows downward
+          + "  vec2 st = (uTileOrigin + tp) / uTexSize;\n"
+          + "  gl_FragColor = texture2D(uTex, st);\n"
+          + "}\n";
+
+        private static final String LINE_VERT =
+            "attribute vec2 aPos; attribute vec4 aColor; varying vec4 vColor;"
+          + "void main(){ vColor = aColor; gl_Position = vec4(aPos, 0.0, 1.0); }";
+        private static final String LINE_FRAG =
+            "precision mediump float; varying vec4 vColor; void main(){ gl_FragColor = vColor; }";
+
+        // Rounded-corner mask: paints the surrounding background colour outside a rounded rectangle.
+        private static final String MASK_FRAG =
+            "precision mediump float; uniform vec2 uSize; uniform float uRadius;\n"
+          + "void main(){ vec2 p = abs(gl_FragCoord.xy - uSize * 0.5) - (uSize * 0.5 - vec2(uRadius));\n"
+          + "  float d = length(max(p, 0.0)) - uRadius;\n"
+          + "  gl_FragColor = vec4(0.078, 0.086, 0.102, smoothstep(-0.5, 0.5, d)); }";
+
+        private int maskProgram, viewW, viewH;
+        private int lineProgram;
+        private final float[] lineData = new float[6 * 6 * 400];
+        private final FloatBuffer lineBuf = ByteBuffer.allocateDirect(lineData.length * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer();
+        private int lineVertices;
+
+        private int program, texId;
+        private int uDebug, uTexMatrix, uTexSize, uTileOrigin, uCenter, uF, uTanHalf, uAspect, uTilt, uMirror, uRadius;
+        private SurfaceTexture st;
+        private final float[] matrix = new float[16];
+        private float aspect = 16f / 9f;
+        private final FloatBuffer quad = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer();
+
+        @Override public void onSurfaceCreated(GL10 g, EGLConfig c) {
+            quad.put(new float[]{-1, -1, 1, -1, -1, 1, 1, 1}).position(0);
+            program = link(VERT, FRAG);
+            lineProgram = link(LINE_VERT, LINE_FRAG);
+            maskProgram = link(VERT, MASK_FRAG);
+            uTexMatrix = GLES20.glGetUniformLocation(program, "uTexMatrix");
+            uTexSize = GLES20.glGetUniformLocation(program, "uTexSize");
+            uTileOrigin = GLES20.glGetUniformLocation(program, "uTileOrigin");
+            uCenter = GLES20.glGetUniformLocation(program, "uCenter");
+            uF = GLES20.glGetUniformLocation(program, "uF");
+            uTanHalf = GLES20.glGetUniformLocation(program, "uTanHalf");
+            uAspect = GLES20.glGetUniformLocation(program, "uAspect");
+            uTilt = GLES20.glGetUniformLocation(program, "uTilt");
+            uMirror = GLES20.glGetUniformLocation(program, "uMirror");
+            uRadius = GLES20.glGetUniformLocation(program, "uRadius");
+            uDebug = GLES20.glGetUniformLocation(program, "uDebug");
+
+            int[] t = new int[1];
+            GLES20.glGenTextures(1, t, 0);
+            texId = t[0];
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            st = new SurfaceTexture(texId);
+            st.setDefaultBufferSize(BUF_W, BUF_H);
+            openCamera(new Surface(st));
+        }
+
+        @Override public void onSurfaceChanged(GL10 g, int w, int h) {
+            GLES20.glViewport(0, 0, w, h);
+            aspect = (float) w / h;
+            viewW = w; viewH = h;
+        }
+
+        private boolean firstFrameLogged;
+
+        @Override public void onDrawFrame(GL10 g) {
+            st.updateTexImage();
+            if (!firstFrameLogged && st.getTimestamp() != 0) { firstFrameLogged = true; Log.i(TAG, "first frame"); }
+            st.getTransformMatrix(matrix);
+            View2 v = views[current];
+            GLES20.glUseProgram(program);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId);
+            GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, matrix, 0);
+            GLES20.glUniform2f(uTexSize, BUF_W, BUF_H);
+            GLES20.glUniform2f(uTileOrigin, current == 0 ? 0 : 1280, 0);
+            GLES20.glUniform2f(uCenter, v.cx, v.cy);
+            GLES20.glUniform1f(uF, v.focal);
+            GLES20.glUniform1f(uTanHalf, (float) Math.tan(Math.toRadians(fovOf(v) / 2)));
+            GLES20.glUniform1f(uAspect, aspect);
+            GLES20.glUniform1f(uTilt, (float) Math.toRadians(v.tilt));
+            GLES20.glUniform1f(uMirror, v.mirror ? 1f : 0f);
+            GLES20.glUniform1f(uRadius, v.radius);
+            GLES20.glUniform1f(uDebug, debug);
+            int pos = GLES20.glGetAttribLocation(program, "aPos");
+            GLES20.glEnableVertexAttribArray(pos);
+            GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 8, quad);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            if (guides && debug == 0) drawGuides(v);
+            drawCornerMask();
+        }
+
+        private void drawCornerMask() {
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+            GLES20.glUseProgram(maskProgram);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(maskProgram, "uSize"), viewW, viewH);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(maskProgram, "uRadius"), dp(22));
+            int pos = GLES20.glGetAttribLocation(maskProgram, "aPos");
+            GLES20.glEnableVertexAttribArray(pos);
+            GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 8, quad);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            GLES20.glDisable(GLES20.GL_BLEND);
+        }
+
+        /**
+         * Ground guide in the Android Auto style: a translucent lane between two soft glowing lines,
+         * short distance ticks at 1, 2 and 3 m, colours from a soft red (near) through amber to green (far).
+         */
+        private void drawGuides(View2 v) {
+            lineVertices = 0;
+            final float w = v.halfWidth;
+            final float zStart = 0.3f, zEnd = 4.5f;
+            final int steps = 24;
+            for (int i = 0; i < steps; i++) {
+                float za = zStart + (zEnd - zStart) * i / steps, zb = zStart + (zEnd - zStart) * (i + 1) / steps;
+                float fade = 1f - 0.7f * i / steps;                       // lane fades out with distance
+                quad(v, -w, w, za, zb, 0.20f * fade);                       // lane
+                for (int side = -1; side <= 1; side += 2) {
+                    quad(v, side * w - 0.10f, side * w + 0.10f, za, zb, 0.28f);   // glow
+                    quad(v, side * w - 0.045f, side * w + 0.045f, za, zb, 0.95f); // core
+                }
+            }
+            final float[] ticks = {1f, 2f, 3f};
+            for (float z : ticks) quad(v, -w * 0.55f, w * 0.55f, z - 0.025f, z + 0.025f, 0.8f);
+            quad(v, -w, w, zStart - 0.04f, zStart + 0.04f, 0.95f);          // nearest edge
+
+            lineBuf.clear();
+            lineBuf.put(lineData, 0, lineVertices * 6).position(0);
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+            GLES20.glUseProgram(lineProgram);
+            int pos = GLES20.glGetAttribLocation(lineProgram, "aPos");
+            int col = GLES20.glGetAttribLocation(lineProgram, "aColor");
+            GLES20.glEnableVertexAttribArray(pos);
+            GLES20.glEnableVertexAttribArray(col);
+            lineBuf.position(0);
+            GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 24, lineBuf);
+            lineBuf.position(2);
+            GLES20.glVertexAttribPointer(col, 4, GLES20.GL_FLOAT, false, 24, lineBuf);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, lineVertices);
+            GLES20.glDisableVertexAttribArray(pos);
+            GLES20.glDisableVertexAttribArray(col);
+            GLES20.glDisable(GLES20.GL_BLEND);
+        }
+
+        /** Adds a ground rectangle x0..x1 (metres, right positive), z0..z1 (metres ahead of the camera). */
+        private void quad(View2 v, float x0, float x1, float z0, float z1, float alpha) {
+            float[] a = new float[2], b = new float[2], c = new float[2], d = new float[2];
+            if (!project(v, x0, z0, a) || !project(v, x1, z0, b) || !project(v, x1, z1, c) || !project(v, x0, z1, d)) return;
+            float[] near = color(z0, alpha), far = color(z1, alpha);
+            vertex(a, near); vertex(b, near); vertex(c, far);
+            vertex(a, near); vertex(c, far); vertex(d, far);
+        }
+
+        private void vertex(float[] p, float[] rgba) {
+            if ((lineVertices + 1) * 6 > lineData.length) return;
+            int o = lineVertices * 6;
+            lineData[o] = p[0]; lineData[o + 1] = p[1];
+            lineData[o + 2] = rgba[0]; lineData[o + 3] = rgba[1]; lineData[o + 4] = rgba[2]; lineData[o + 5] = rgba[3];
+            lineVertices++;
+        }
+
+        // Material "you are close / careful / clear" colours: #F28B82, #FDD663, #81C995.
+        private final float[] RED = {0.95f, 0.545f, 0.51f}, AMBER = {0.99f, 0.84f, 0.39f}, GREEN = {0.51f, 0.79f, 0.585f};
+
+        private float[] color(float z, float alpha) {
+            float k = Math.max(0f, Math.min(1f, (z - 0.3f) / 3.2f));
+            float[] a = k < 0.5f ? RED : AMBER, b = k < 0.5f ? AMBER : GREEN;
+            float t = k < 0.5f ? k * 2 : (k - 0.5f) * 2;
+            return new float[]{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, alpha};
+        }
+
+        /** Ground point -> screen (-1..1) for the flattened view; false if it is behind the camera. */
+        private boolean project(View2 v, float x, float z, float[] out) {
+            double pitch = Math.toRadians(v.lensPitch - v.tilt);   // virtual camera pitch below the horizon
+            double yc = -v.height * Math.cos(pitch) + z * Math.sin(pitch);
+            double zc = v.height * Math.sin(pitch) + z * Math.cos(pitch);
+            if (zc < 0.05) return false;
+            double th = Math.tan(Math.toRadians(fovOf(v) / 2));
+            out[0] = (float) (x / (zc * th));
+            out[1] = (float) (yc / (zc * th / aspect));
+            return true;
+        }
+
+        private int link(String vs, String fs) {
+            int v = compile(GLES20.GL_VERTEX_SHADER, vs), f = compile(GLES20.GL_FRAGMENT_SHADER, fs);
+            int p = GLES20.glCreateProgram();
+            GLES20.glAttachShader(p, v);
+            GLES20.glAttachShader(p, f);
+            GLES20.glLinkProgram(p);
+            return p;
+        }
+
+        private int compile(int type, String src) {
+            int s = GLES20.glCreateShader(type);
+            GLES20.glShaderSource(s, src);
+            GLES20.glCompileShader(s);
+            int[] ok = new int[1];
+            GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0);
+            if (ok[0] == 0) Log.e(TAG, "shader: " + GLES20.glGetShaderInfoLog(s));
+            return s;
+        }
+    }
+}
