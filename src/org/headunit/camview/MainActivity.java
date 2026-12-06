@@ -544,21 +544,25 @@ public class MainActivity extends Activity {
         private void drawGuides(View2 v) {
             lineVertices = 0;
             final float w = v.halfWidth;
+            // Everything is spaced evenly on the screen (not in metres), so the lines look equally apart.
             final float zStart = 0.5f, zEnd = 4.5f;
-            final int segments = 16;
-            final float pitch = (zEnd - zStart) / segments;
+            final int segments = 8;
+            final float gap = 0.45f;                                  // share of each step left empty
+            float yStart = groundY(v, zStart), yEnd = groundY(v, zEnd);
             for (int i = 0; i < segments; i++) {
-                float za = zStart + pitch * i + 0.06f, zb = zStart + pitch * (i + 1) - 0.06f;   // gap between segments
+                float za = zAtY(v, yStart + (yEnd - yStart) * (i + gap / 2) / segments);
+                float zb = zAtY(v, yStart + (yEnd - yStart) * (i + 1 - gap / 2) / segments);
                 float[] c = color((za + zb) / 2);
                 for (int side = -1; side <= 1; side += 2) capsule(v, side * w, za, side * w, zb, 0.09f, c);
             }
-            // Distance bars, each one a row of short dashes.
-            final int dashes = 5;
+            // Distance bars between every second pair of segments, each one a row of short dashes.
+            final int dashes = 4;
             final float span = 1.7f * w, step = span / dashes;
-            for (float z : new float[]{0.75f, 1.5f, 2.25f, 3f, 3.75f}) {
+            for (int k = 2; k <= segments; k += 2) {
+                float z = zAtY(v, yStart + (yEnd - yStart) * k / segments);
                 float[] c = color(z);
                 for (int i = 0; i < dashes; i++) {
-                    float x0 = -span / 2 + step * i + 0.04f, x1 = -span / 2 + step * (i + 1) - 0.04f;
+                    float x0 = -span / 2 + step * (i + gap / 2), x1 = -span / 2 + step * (i + 1 - gap / 2);
                     capsule(v, x0, z, x1, z, 0.07f, c);
                 }
             }
@@ -628,6 +632,22 @@ public class MainActivity extends Activity {
         private final float[] RED = {0.90f, 0.15f, 0.13f, 1f}, YELLOW = {1f, 0.84f, 0f, 1f}, GREEN = {0f, 0.78f, 0.33f, 1f};
 
         private float[] color(float z) { return z < 1.6f ? RED : z < 3.1f ? YELLOW : GREEN; }
+
+        /** Screen height of the ground point z metres ahead, on the car's centre line. */
+        private float groundY(View2 v, float z) {
+            float[] o = new float[2];
+            return project(v, 0, z, o) ? o[1] : -2f;
+        }
+
+        /** Inverse of groundY (the ground rises on screen with distance): bisection. */
+        private float zAtY(View2 v, float y) {
+            float lo = 0.1f, hi = 30f;
+            for (int i = 0; i < 30; i++) {
+                float mid = (lo + hi) / 2;
+                if (groundY(v, mid) < y) lo = mid; else hi = mid;
+            }
+            return (lo + hi) / 2;
+        }
 
         /** Ground point -> screen (-1..1) for the flattened view; false if it is behind the camera. */
         private boolean project(View2 v, float x, float z, float[] out) {
