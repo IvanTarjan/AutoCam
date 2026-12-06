@@ -544,26 +544,42 @@ public class MainActivity extends Activity {
         private void drawGuides(View2 v) {
             lineVertices = 0;
             final float w = v.halfWidth;
-            // Everything is spaced evenly on the screen (not in metres), so the lines look equally apart.
+            // Everything is laid out on the screen, ignoring perspective: every gap between two pieces is the same
+            // size and every piece has the same thickness. Only the positions come from the ground projection.
             final float zStart = 0.5f, zEnd = 4.5f;
             final int segments = 8;
-            final float gap = 0.45f;                                  // share of each step left empty
             float yStart = groundY(v, zStart), yEnd = groundY(v, zEnd);
+            float pitchY = (yEnd - yStart) / segments, halfGap = pitchY * 0.3f;
+            float[] gapA = ground(v, w, zAtY(v, yStart + pitchY * 2 - halfGap)), gapB = ground(v, w, zAtY(v, yStart + pitchY * 2 + halfGap));
+            final float gap = (float) Math.hypot(gapB[0] - gapA[0], gapB[1] - gapA[1]);   // the one gap size, in screen units
+            final float r = 0.022f;                                                          // the one half-thickness
+
             for (int i = 0; i < segments; i++) {
-                float za = zAtY(v, yStart + (yEnd - yStart) * (i + gap / 2) / segments);
-                float zb = zAtY(v, yStart + (yEnd - yStart) * (i + 1 - gap / 2) / segments);
+                float za = zAtY(v, yStart + pitchY * i + (i == 0 ? 0 : halfGap));
+                float zb = zAtY(v, yStart + pitchY * (i + 1) - halfGap);
                 float[] c = color((za + zb) / 2);
-                for (int side = -1; side <= 1; side += 2) capsule(v, side * w, za, side * w, zb, 0.09f, c);
+                for (int side = -1; side <= 1; side += 2) {
+                    float[] p0 = ground(v, side * w, za), p1 = ground(v, side * w, zb);
+                    capsule(p0[0], p0[1], p1[0], p1[1], r, c);
+                }
             }
-            // Distance bars between every second pair of segments, each one a row of short dashes.
-            final int dashes = 4;
-            final float span = 1.7f * w, step = span / dashes;
+            // Distance bars between every second pair of segments: rows of dashes separated by that same gap.
+            float segLen = 0;
+            {   float[] p0 = ground(v, w, zAtY(v, yStart + pitchY + halfGap)), p1 = ground(v, w, zAtY(v, yStart + pitchY * 2 - halfGap));
+                segLen = (float) Math.hypot(p1[0] - p0[0], p1[1] - p0[1]); }
             for (int k = 2; k <= segments; k += 2) {
-                float z = zAtY(v, yStart + (yEnd - yStart) * k / segments);
-                float[] c = color(z);
-                for (int i = 0; i < dashes; i++) {
-                    float x0 = -span / 2 + step * (i + gap / 2), x1 = -span / 2 + step * (i + 1 - gap / 2);
-                    capsule(v, x0, z, x1, z, 0.07f, c);
+                float z = zAtY(v, yStart + pitchY * k);
+                float[] c = color(z), l = ground(v, -w, z), rt = ground(v, w, z);
+                float full = (float) Math.hypot(rt[0] - l[0], rt[1] - l[1]);
+                float ux = (rt[0] - l[0]) / full, uy = (rt[1] - l[1]) / full;
+                l = new float[]{l[0] + ux * gap, l[1] + uy * gap};   // keep the same gap from the side lines
+                float width = full - 2 * gap;
+                if (width < 0) continue;
+                int n = Math.max(1, Math.round((width + gap) / (segLen + gap)));
+                float len = (width - (n - 1) * gap) / n;
+                for (int i = 0; i < n; i++) {
+                    float s0 = i * (len + gap), s1 = s0 + len;
+                    capsule(l[0] + ux * s0, l[1] + uy * s0, l[0] + ux * s1, l[1] + uy * s1, r, c);
                 }
             }
 
@@ -586,28 +602,32 @@ public class MainActivity extends Activity {
             GLES20.glDisable(GLES20.GL_BLEND);
         }
 
-        /** Rounded-end line between two ground points, width in metres, drawn in one solid colour. */
-        private void capsule(View2 v, float x0, float z0, float x1, float z1, float width, float[] rgba) {
-            float[] a = new float[2], b = new float[2], wa = new float[2], wb = new float[2];
-            if (!project(v, x0, z0, a) || !project(v, x1, z1, b)
-                || !project(v, x0 + width / 2, z0, wa) || !project(v, x1 + width / 2, z1, wb)) return;
-            // Work in screen space with square units so the end caps are round.
-            float ax = a[0] * aspect, ay = a[1], bx = b[0] * aspect, by = b[1];
-            float ra = Math.abs(wa[0] - a[0]) * aspect, rb = Math.abs(wb[0] - b[0]) * aspect;
-            float dx = bx - ax, dy = by - ay, len = (float) Math.sqrt(dx * dx + dy * dy);
-            if (len < 1e-6f) return;
-            float nx = -dy / len, ny = dx / len;
-            float[][] q = {{ax + nx * ra, ay + ny * ra}, {ax - nx * ra, ay - ny * ra},
-                           {bx - nx * rb, by - ny * rb}, {bx + nx * rb, by + ny * rb}};
-            tri(q[0], q[1], q[2], rgba); tri(q[0], q[2], q[3], rgba);
-            disc(ax, ay, ra, rgba);
-            disc(bx, by, rb, rgba);
+        /** Ground point -> screen in square units (x already multiplied by the aspect ratio). */
+        private float[] ground(View2 v, float x, float z) {
+            float[] o = new float[2];
+            if (!project(v, x, z, o)) return new float[]{0, -2};
+            return new float[]{o[0] * aspect, o[1]};
         }
 
-        private void disc(float cx, float cy, float r, float[] rgba) {
-            final int n = 10;
+        /** Rounded-end line between two screen points (square units), one solid colour. */
+        private void capsule(float ax, float ay, float bx, float by, float r, float[] rgba) {
+            float dx = bx - ax, dy = by - ay, len = (float) Math.sqrt(dx * dx + dy * dy);
+            if (len > 1e-6f) {
+                float nx = -dy / len, ny = dx / len;
+                float[][] q = {{ax + nx * r, ay + ny * r}, {ax - nx * r, ay - ny * r},
+                               {bx - nx * r, by - ny * r}, {bx + nx * r, by + ny * r}};
+                tri(q[0], q[1], q[2], rgba); tri(q[0], q[2], q[3], rgba);
+            }
+            // Half discs only (no overlap with the body), so the translucent colour is even everywhere.
+            if (len > 1e-6f) { cap(ax, ay, r, -dx / len, -dy / len, rgba); cap(bx, by, r, dx / len, dy / len, rgba); }
+        }
+
+        /** Half disc centred on (cx, cy), bulging in direction (dx, dy). */
+        private void cap(float cx, float cy, float r, float dx, float dy, float[] rgba) {
+            final int n = 8;
+            double base = Math.atan2(dy, dx) - Math.PI / 2;
             for (int i = 0; i < n; i++) {
-                double t0 = 2 * Math.PI * i / n, t1 = 2 * Math.PI * (i + 1) / n;
+                double t0 = base + Math.PI * i / n, t1 = base + Math.PI * (i + 1) / n;
                 tri(new float[]{cx, cy}, new float[]{cx + r * (float) Math.cos(t0), cy + r * (float) Math.sin(t0)},
                     new float[]{cx + r * (float) Math.cos(t1), cy + r * (float) Math.sin(t1)}, rgba);
             }
@@ -629,9 +649,9 @@ public class MainActivity extends Activity {
         }
 
         // Pure signal colours: red when close, yellow in the middle, green when there is room.
-        private final float[] RED = {0.90f, 0.15f, 0.13f, 1f}, YELLOW = {1f, 0.84f, 0f, 1f}, GREEN = {0f, 0.78f, 0.33f, 1f};
+        private final float[] RED = {0.90f, 0.15f, 0.13f, 0.72f}, YELLOW = {1f, 0.84f, 0f, 0.72f}, GREEN = {0f, 0.78f, 0.33f, 0.72f};
 
-        private float[] color(float z) { return z < 1.6f ? RED : z < 3.1f ? YELLOW : GREEN; }
+        private float[] color(float z) { return z < 1.6f ? RED : z < 3.1f ? YELLOW : GREEN; }   // alpha is set in the arrays
 
         /** Screen height of the ground point z metres ahead, on the car's centre line. */
         private float groundY(View2 v, float z) {
