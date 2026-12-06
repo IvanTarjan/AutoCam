@@ -445,7 +445,7 @@ public class MainActivity extends Activity {
 
         private int maskProgram, viewW, viewH;
         private int lineProgram;
-        private final float[] lineData = new float[6 * 3000];
+        private final float[] lineData = new float[6 * 8000];
         private final FloatBuffer lineBuf = ByteBuffer.allocateDirect(lineData.length * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer();
         private int lineVertices;
@@ -545,14 +545,23 @@ public class MainActivity extends Activity {
             lineVertices = 0;
             final float w = v.halfWidth;
             final float zStart = 0.5f, zEnd = 4.5f;
-            final int segments = 14;
+            final int segments = 16;
             final float pitch = (zEnd - zStart) / segments;
             for (int i = 0; i < segments; i++) {
-                float za = zStart + pitch * i + 0.06f, zb = zStart + pitch * (i + 1) - 0.06f;
+                float za = zStart + pitch * i + 0.06f, zb = zStart + pitch * (i + 1) - 0.06f;   // gap between segments
                 float[] c = color((za + zb) / 2);
                 for (int side = -1; side <= 1; side += 2) capsule(v, side * w, za, side * w, zb, 0.09f, c);
             }
-            for (float z : new float[]{1f, 2f, 3f}) capsule(v, -w * 0.45f, z, w * 0.45f, z, 0.07f, color(z));
+            // Distance bars, each one a row of short dashes.
+            final int dashes = 5;
+            final float span = 1.7f * w, step = span / dashes;
+            for (float z : new float[]{0.75f, 1.5f, 2.25f, 3f, 3.75f}) {
+                float[] c = color(z);
+                for (int i = 0; i < dashes; i++) {
+                    float x0 = -span / 2 + step * i + 0.04f, x1 = -span / 2 + step * (i + 1) - 0.04f;
+                    capsule(v, x0, z, x1, z, 0.07f, c);
+                }
+            }
 
             lineBuf.clear();
             lineBuf.put(lineData, 0, lineVertices * 6).position(0);
@@ -592,7 +601,7 @@ public class MainActivity extends Activity {
         }
 
         private void disc(float cx, float cy, float r, float[] rgba) {
-            final int n = 14;
+            final int n = 10;
             for (int i = 0; i < n; i++) {
                 double t0 = 2 * Math.PI * i / n, t1 = 2 * Math.PI * (i + 1) / n;
                 tri(new float[]{cx, cy}, new float[]{cx + r * (float) Math.cos(t0), cy + r * (float) Math.sin(t0)},
@@ -615,15 +624,10 @@ public class MainActivity extends Activity {
             lineVertices++;
         }
 
-        // Material "you are close / careful / clear" colours: #F28B82, #FDD663, #81C995.
-        private final float[] RED = {0.95f, 0.545f, 0.51f}, AMBER = {0.99f, 0.84f, 0.39f}, GREEN = {0.51f, 0.79f, 0.585f};
+        // Pure signal colours: red when close, yellow in the middle, green when there is room.
+        private final float[] RED = {0.90f, 0.15f, 0.13f, 1f}, YELLOW = {1f, 0.84f, 0f, 1f}, GREEN = {0f, 0.78f, 0.33f, 1f};
 
-        private float[] color(float z) {
-            float k = Math.max(0f, Math.min(1f, (z - 0.5f) / 3.0f));
-            float[] a = k < 0.5f ? RED : AMBER, b = k < 0.5f ? AMBER : GREEN;
-            float t = k < 0.5f ? k * 2 : (k - 0.5f) * 2;
-            return new float[]{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 1f};
-        }
+        private float[] color(float z) { return z < 1.6f ? RED : z < 3.1f ? YELLOW : GREEN; }
 
         /** Ground point -> screen (-1..1) for the flattened view; false if it is behind the camera. */
         private boolean project(View2 v, float x, float z, float[] out) {
