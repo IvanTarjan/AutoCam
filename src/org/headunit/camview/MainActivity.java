@@ -159,7 +159,7 @@ public class MainActivity extends Activity {
                 new Runnable() { public void run() { keepOn(); } });
         keepButton.setVisibility(View.GONE);
         bar.addView(sideButton(keepButton));
-        wideButton = new SideButton(this, SideButton.Icon.WIDE, SideButton.Tone.NEUTRAL, "Enfocado", new Runnable() {
+        wideButton = new SideButton(this, SideButton.Icon.FOCUS, SideButton.Tone.NEUTRAL, "Enfocado", new Runnable() {
             public void run() { setWide(!views[current].wide); } });
         bar.addView(sideButton(wideButton));
         // Settings is half as tall as it was with three buttons (a third of the bar -> a sixth).
@@ -332,6 +332,7 @@ public class MainActivity extends Activity {
         viewLabel.setText(current == 0 ? "Delantera" : "Trasera");
         wideButton.setLabel(views[current].wide ? "Amplio" : "Enfocado");
         wideButton.setActive(views[current].wide);
+        wideButton.setIcon(views[current].wide ? SideButton.Icon.WIDE : SideButton.Icon.FOCUS);
         if (settings.getVisibility() == View.VISIBLE) settings.refresh();
     }
 
@@ -564,13 +565,13 @@ public class MainActivity extends Activity {
                 }
             }
             // Distance bars between every second pair of segments, each one a single line kept one gap away from the
-            // side lines. The last (green) bar closes the lane: it runs corner to corner.
-            for (int k = 2; k <= segments; k += 2) {
+            // side lines.
+            for (int k = 2; k < segments; k += 2) {   // no bar at the far end
                 float z = zAtY(v, yStart + pitchY * k);
                 float[] c = color(z), l = ground(v, -w, z), rt = ground(v, w, z);
                 float full = (float) Math.hypot(rt[0] - l[0], rt[1] - l[1]);
                 float ux = (rt[0] - l[0]) / full, uy = (rt[1] - l[1]) / full;
-                float inset = k == segments ? 0 : gap;
+                float inset = gap;
                 if (full - 2 * inset <= 0) continue;
                 capsule(l[0] + ux * inset, l[1] + uy * inset, rt[0] - ux * inset, rt[1] - uy * inset, r, c);
             }
