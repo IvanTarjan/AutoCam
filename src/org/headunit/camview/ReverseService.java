@@ -35,10 +35,10 @@ public class ReverseService extends Service {
     public void onCreate() {
         super.onCreate();
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.createNotificationChannel(new NotificationChannel("cam", "CamView", NotificationManager.IMPORTANCE_MIN));
+        nm.createNotificationChannel(new NotificationChannel("cam", getString(R.string.app_name), NotificationManager.IMPORTANCE_MIN));
         Notification n = new Notification.Builder(this, "cam")
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentTitle("CamView listening for reverse")
+                .setContentTitle(getString(R.string.notification))
                 .build();
         startForeground(1, n);
         subscribe();

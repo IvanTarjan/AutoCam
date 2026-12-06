@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AutoCam</string>
+    <string name="notification">AutoCam está escuchando la marcha atrás</string>
+    <string name="front">Delantera</string>
+    <string name="rear">Trasera</string>
+    <string name="focused">Enfocado</string>
+    <string name="wide">Amplio</string>
+    <string name="close">Cerrar</string>
+    <string name="keep">Mantener</string>
+    <string name="keep_countdown">Mantener (%1$d s)</string>
+    <string name="settings">Ajustes</string>
+    <string name="guides">Líneas de guía</string>
+    <string name="height">Altura de la cámara</string>
+    <string name="width">Ancho del auto</string>
+    <string name="pitch">Cabeceo de la lente</string>
+    <string name="fov">Campo de visión</string>
+    <string name="tilt">Inclinación de la imagen</string>
+    <string name="fisheye">Corrección del ojo de pez</string>
+    <string name="mirror">Espejo</string>
+</resources>

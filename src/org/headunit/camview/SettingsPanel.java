@@ -21,6 +21,8 @@ final class SettingsPanel extends FrameLayout {
         MainActivity.View2 view();
         int viewIndex();                 // 0 front, 1 rear
         void selectView(int index);
+        int modeIndex();                 // 0 focused, 1 wide
+        void selectMode(int index);
         boolean guides();
         void setGuides(boolean on);
         void changed();
@@ -32,7 +34,7 @@ final class SettingsPanel extends FrameLayout {
     private final Host host;
     private final float density;
     private final TextView title;
-    private final TextView[] segments = new TextView[2];
+    private final TextView[][] segments = new TextView[2][2];   // [row: camera, mode][option]
     private final List<Runnable> refreshers = new ArrayList<>();
 
     SettingsPanel(Context c, Host host) {
@@ -56,56 +58,39 @@ final class SettingsPanel extends FrameLayout {
         header.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
         column.addView(header);
 
-        // Which camera the settings below apply to; also switches the picture so the change is visible.
-        LinearLayout seg = new LinearLayout(c);
-        seg.setBackground(round(ROW, 24));
-        seg.setPadding(dp(4), dp(4), dp(4), dp(4));
-        String[] names = {"Delantera", "Trasera"};
-        for (int i = 0; i < 2; i++) {
-            final int index = i;
-            TextView t = new TextView(c);
-            t.setText(names[i]);
-            t.setTextSize(17);
-            t.setGravity(Gravity.CENTER);
-            t.setOnClickListener(new OnClickListener() {
-                @Override public void onClick(View v) { host.selectView(index); refresh(); }
-            });
-            segments[i] = t;
-            seg.addView(t, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        }
-        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(-1, -2);
-        segLp.topMargin = dp(8);
-        column.addView(seg, segLp);
+        // Which camera and which mode (focused / wide) the settings below apply to; selecting also shows it.
+        column.addView(segmented(c, new int[]{R.string.front, R.string.rear}, 0));
+        column.addView(segmented(c, new int[]{R.string.focused, R.string.wide}, 1));
 
-        column.addView(switchRow("Líneas de guía", new Toggle() {
+        column.addView(switchRow(R.string.guides, new Toggle() {
             public boolean get() { return host.guides(); }
             public void set(boolean on) { host.setGuides(on); }
         }));
-        column.addView(stepperRow("Altura de la cámara", new Value() {
+        column.addView(stepperRow(R.string.height, new Value() {
             public String text() { return String.format("%.2f m", host.view().height); }
             public void step(int d) { host.view().height += d * 0.05f; }
         }));
-        column.addView(stepperRow("Ancho del auto", new Value() {
+        column.addView(stepperRow(R.string.width, new Value() {
             public String text() { return String.format("%.2f m", host.view().halfWidth * 2); }
             public void step(int d) { host.view().halfWidth += d * 0.05f; }
         }));
-        column.addView(stepperRow("Cabeceo de la lente", new Value() {
+        column.addView(stepperRow(R.string.pitch, new Value() {
             public String text() { return (int) host.view().lensPitch + "°"; }
             public void step(int d) { host.view().lensPitch += d * 2; }
         }));
-        column.addView(stepperRow("Campo de visión", new Value() {
+        column.addView(stepperRow(R.string.fov, new Value() {
             public String text() { return (int) host.view().fov + "°"; }
             public void step(int d) { host.view().fov += d * 5; }
         }));
-        column.addView(stepperRow("Inclinación de la imagen", new Value() {
+        column.addView(stepperRow(R.string.tilt, new Value() {
             public String text() { return (int) host.view().tilt + "°"; }
             public void step(int d) { host.view().tilt += d * 3; }
         }));
-        column.addView(stepperRow("Corrección del ojo de pez", new Value() {
+        column.addView(stepperRow(R.string.fisheye, new Value() {
             public String text() { return String.valueOf((int) host.view().focal); }
             public void step(int d) { host.view().focal += d * 10; }
         }));
-        column.addView(switchRow("Espejo", new Toggle() {
+        column.addView(switchRow(R.string.mirror, new Toggle() {
             public boolean get() { return host.view().mirror; }
             public void set(boolean on) { host.view().mirror = on; }
         }));
@@ -118,9 +103,38 @@ final class SettingsPanel extends FrameLayout {
 
     /** Re-reads every value; call when the panel opens or the camera being edited changes. */
     void refresh() {
-        title.setText("Ajustes");
-        for (int i = 0; i < 2; i++) styleSegment(segments[i], host.viewIndex() == i);
+        title.setText(R.string.settings);
+        for (int i = 0; i < 2; i++) {
+            styleSegment(segments[0][i], host.viewIndex() == i);
+            styleSegment(segments[1][i], host.modeIndex() == i);
+        }
         for (Runnable r : refreshers) r.run();
+    }
+
+    /** Two-option pill switch; row 0 picks the camera, row 1 the focused / wide mode. */
+    private View segmented(Context c, int[] names, final int row) {
+        LinearLayout seg = new LinearLayout(c);
+        seg.setBackground(round(ROW, 24));
+        seg.setPadding(dp(4), dp(4), dp(4), dp(4));
+        for (int i = 0; i < 2; i++) {
+            final int index = i;
+            TextView t = new TextView(c);
+            t.setText(names[i]);
+            t.setTextSize(17);
+            t.setGravity(Gravity.CENTER);
+            t.setOnClickListener(new OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (row == 0) host.selectView(index); else host.selectMode(index);
+                    refresh();
+                }
+            });
+            segments[row][i] = t;
+            seg.addView(t, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(8);
+        seg.setLayoutParams(lp);
+        return seg;
     }
 
     private void styleSegment(TextView t, boolean selected) {
@@ -131,7 +145,7 @@ final class SettingsPanel extends FrameLayout {
     private interface Value { String text(); void step(int direction); }
     private interface Toggle { boolean get(); void set(boolean on); }
 
-    private View stepperRow(String label, final Value v) {
+    private View stepperRow(int label, final Value v) {
         LinearLayout row = row(label);
         final TextView value = new TextView(getContext());
         value.setTextColor(TEXT);
@@ -153,7 +167,7 @@ final class SettingsPanel extends FrameLayout {
         };
     }
 
-    private View switchRow(String label, final Toggle t) {
+    private View switchRow(int label, final Toggle t) {
         LinearLayout row = row(label);
         final Switch sw = new Switch(getContext());
         sw.setOnClickListener(new OnClickListener() {
@@ -164,7 +178,7 @@ final class SettingsPanel extends FrameLayout {
         return row;
     }
 
-    private LinearLayout row(String label) {
+    private LinearLayout row(int label) {
         LinearLayout row = new LinearLayout(getContext());
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setBackground(round(ROW, 20));

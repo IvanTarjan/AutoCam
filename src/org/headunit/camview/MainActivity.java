@@ -32,7 +32,9 @@ import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.Collections;
 
+import javax.microedition.khronos.egl.EGL10;
 import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.egl.EGLDisplay;
 import javax.microedition.khronos.opengles.GL10;
 
 /**
@@ -59,7 +61,7 @@ public class MainActivity extends Activity {
         // Ground guide lines: camera height and lens pitch below the horizon (metres / degrees), half car width.
         float height, lensPitch, halfWidth;
         boolean guides = true;   // draw the ground guide lines
-        boolean wide;            // wider field of view, picture bent so it fills the frame
+        boolean wide;            // this is the wide set: picture is bent so it fills the frame (not saved, fixed per set)
         View2(float fov, float tilt, float focal, float cx, float cy, float radius, boolean mirror,
               float height, float lensPitch, float halfWidth) {
             this.fov = fov; this.tilt = tilt; this.focal = focal; this.cx = cx; this.cy = cy;
@@ -69,12 +71,18 @@ public class MainActivity extends Activity {
     }
 
     // The lens axis sits about 26 deg below the horizon (measured from the horizon in the raw rear frame).
-    private final View2[] views = { defaults(0), defaults(1) };
+    // Every camera has two complete settings sets: focused (index 0) and wide (index 1).
+    private final View2[][] sets = {{defaults(0, false), defaults(0, true)}, {defaults(1, false), defaults(1, true)}};
+    private final boolean[] wideMode = new boolean[2];   // which set each camera is showing
 
-    private static View2 defaults(int i) {
-        return i == 0 ? new View2(100, 8, 353, 630, 350, 600, true, 0.65f, 26, 0.89f)    // front
-                      : new View2(100, 8, 353, 630, 350, 600, true, 0.90f, 26, 0.89f);   // rear
+    private static View2 defaults(int i, boolean wide) {
+        View2 v = i == 0 ? new View2(100, 8, 353, 630, 350, 600, true, 0.65f, 26, 0.89f)    // front
+                         : new View2(100, 8, 353, 630, 350, 600, true, 0.90f, 26, 0.89f);   // rear
+        if (wide) { v.fov = 135; v.wide = true; }
+        return v;
     }
+
+    private View2 cur() { return sets[current][wideMode[current] ? 1 : 0]; }
     private volatile int debug;
     private int current = 1;   // 0 front, 1 rear
     private Mode mode = Mode.MANUAL;
@@ -106,6 +114,7 @@ public class MainActivity extends Activity {
 
         gl = new GLSurfaceView(this);
         gl.setEGLContextClientVersion(2);
+        gl.setEGLConfigChooser(new MsaaChooser());   // smooth edges on the guide lines
         gl.setRenderer(new Renderer());
         gl.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
 
@@ -133,11 +142,13 @@ public class MainActivity extends Activity {
 
         // Settings card, hidden until "Ajustes" is pressed.
         settings = new SettingsPanel(this, new SettingsPanel.Host() {
-            public View2 view() { return views[current]; }
+            public View2 view() { return cur(); }
+            public int modeIndex() { return wideMode[current] ? 1 : 0; }
+            public void selectMode(int index) { setWide(index == 1); }
             public int viewIndex() { return current; }
             public void selectView(int index) { manualView(index); }
-            public boolean guides() { return views[current].guides; }
-            public void setGuides(boolean on) { views[current].guides = on; }
+            public boolean guides() { return cur().guides; }
+            public void setGuides(boolean on) { cur().guides = on; }
             public void changed() { MainActivity.this.changed(); }
             public void close() { settings.setVisibility(View.GONE); }
         });
@@ -153,17 +164,17 @@ public class MainActivity extends Activity {
         bar.setBackgroundColor(0xFF14161A);
         int pad = dp(8);
         bar.setPadding(pad, pad, pad, pad);
-        bar.addView(sideButton(new SideButton(this, SideButton.Icon.CLOSE, SideButton.Tone.DANGER, "Cerrar",
+        bar.addView(sideButton(new SideButton(this, SideButton.Icon.CLOSE, SideButton.Tone.DANGER, getString(R.string.close),
                 new Runnable() { public void run() { closeByUser(); } })));
-        keepButton = new SideButton(this, SideButton.Icon.KEEP, SideButton.Tone.NEUTRAL, "Mantener",
+        keepButton = new SideButton(this, SideButton.Icon.KEEP, SideButton.Tone.NEUTRAL, getString(R.string.keep),
                 new Runnable() { public void run() { keepOn(); } });
         keepButton.setVisibility(View.GONE);
         bar.addView(sideButton(keepButton));
-        wideButton = new SideButton(this, SideButton.Icon.FOCUS, SideButton.Tone.NEUTRAL, "Enfocado", new Runnable() {
-            public void run() { setWide(!views[current].wide); } });
+        wideButton = new SideButton(this, SideButton.Icon.FOCUS, SideButton.Tone.NEUTRAL, getString(R.string.focused), new Runnable() {
+            public void run() { setWide(!wideMode[current]); } });
         bar.addView(sideButton(wideButton));
         // Settings is half as tall as it was with three buttons (a third of the bar -> a sixth).
-        SideButton settingsButton = new SideButton(this, SideButton.Icon.SETTINGS, SideButton.Tone.NEUTRAL, "Ajustes",
+        SideButton settingsButton = new SideButton(this, SideButton.Icon.SETTINGS, SideButton.Tone.NEUTRAL, getString(R.string.settings),
                 new Runnable() { public void run() { toggleSettings(); } });
         LinearLayout.LayoutParams slp = sideParams();
         slp.weight = 0.4f;
@@ -196,6 +207,26 @@ public class MainActivity extends Activity {
         if (instance == this) instance = null;
         ui.removeCallbacksAndMessages(null);
         super.onDestroy();
+    }
+
+    /** Picks an RGBA8 OpenGL ES 2 config with 4x multisampling, falling back to no multisampling. */
+    private static final class MsaaChooser implements GLSurfaceView.EGLConfigChooser {
+        @Override public EGLConfig chooseConfig(EGL10 egl, EGLDisplay display) {
+            for (int samples : new int[]{4, 2, 0}) {
+                int[] attrs = {
+                    EGL10.EGL_RENDERABLE_TYPE, 4,   // EGL_OPENGL_ES2_BIT
+                    EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8, EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_ALPHA_SIZE, 8,
+                    EGL10.EGL_SAMPLE_BUFFERS, samples > 0 ? 1 : 0, EGL10.EGL_SAMPLES, samples,
+                    EGL10.EGL_NONE};
+                EGLConfig[] out = new EGLConfig[1];
+                int[] n = new int[1];
+                if (egl.eglChooseConfig(display, attrs, out, 1, n) && n[0] > 0) {
+                    Log.i(TAG, "EGL config with " + samples + " samples");
+                    return out[0];
+                }
+            }
+            throw new IllegalStateException("no EGL config");
+        }
     }
 
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
@@ -247,7 +278,7 @@ public class MainActivity extends Activity {
     };
 
     private void refreshKeepLabel() {
-        keepButton.setLabel("Mantener\n" + secondsLeft + " s");
+        keepButton.setLabel(getString(R.string.keep_countdown, secondsLeft));
     }
 
     /** Called by ReverseService on the main thread when reverse is engaged and the viewer is already visible. */
@@ -279,16 +310,19 @@ public class MainActivity extends Activity {
         if (reset != null) {
             for (int i = 0; i < 2; i++) {
                 if (!reset.equals("all") && !reset.equals(i == 0 ? "front" : "rear")) continue;
-                views[i] = defaults(i);
-                String k = i == 0 ? "front." : "rear.";
+                sets[i][0] = defaults(i, false);
+                sets[i][1] = defaults(i, true);
+                wideMode[i] = false;
                 SharedPreferences.Editor e = prefs.edit();
-                for (String f : new String[]{"fov", "tilt", "lens", "cx", "cy", "mirror", "height", "pitch", "width", "guides", "wide"}) e.remove(k + f);
+                e.remove(key(i, "wide"));
+                for (int m = 0; m < 2; m++)
+                    for (String f : new String[]{"fov", "tilt", "lens", "cx", "cy", "mirror", "height", "pitch", "width", "guides"}) e.remove(key(i, m, f));
                 e.apply();
             }
         }
         String v = in.getStringExtra("view");
         int idx = v == null ? current : (v.equals("front") ? 0 : 1);
-        View2 w = views[idx];
+        View2 w = sets[idx][wideMode[idx] ? 1 : 0];
         boolean any = false;
         if (in.hasExtra("fov")) { w.fov = Float.parseFloat(in.getStringExtra("fov")); any = true; }
         if (in.hasExtra("tilt")) { w.tilt = Float.parseFloat(in.getStringExtra("tilt")); any = true; }
@@ -302,42 +336,49 @@ public class MainActivity extends Activity {
         if (any) save(idx);
     }
 
+    private static String key(int cam, String name) { return (cam == 0 ? "front." : "rear.") + name; }
+    private static String key(int cam, int mode, String name) { return (cam == 0 ? "front." : "rear.") + (mode == 1 ? "w." : "") + name; }
+
     private void load(int i) {
-        View2 w = views[i];
-        String k = i == 0 ? "front." : "rear.";
-        w.fov = prefs.getFloat(k + "fov", w.fov);
-        w.tilt = prefs.getFloat(k + "tilt", w.tilt);
-        w.focal = prefs.getFloat(k + "lens", w.focal);
-        w.cx = prefs.getFloat(k + "cx", w.cx);
-        w.cy = prefs.getFloat(k + "cy", w.cy);
-        w.mirror = prefs.getBoolean(k + "mirror", w.mirror);
-        w.height = prefs.getFloat(k + "height", w.height);
-        w.lensPitch = prefs.getFloat(k + "pitch", w.lensPitch);
-        w.halfWidth = prefs.getFloat(k + "width", w.halfWidth);
-        w.guides = prefs.getBoolean(k + "guides", w.guides);
-        w.wide = prefs.getBoolean(k + "wide", w.wide);
+        wideMode[i] = prefs.getBoolean(key(i, "wide"), false);
+        for (int m = 0; m < 2; m++) {
+            View2 w = sets[i][m];
+            w.fov = prefs.getFloat(key(i, m, "fov"), w.fov);
+            w.tilt = prefs.getFloat(key(i, m, "tilt"), w.tilt);
+            w.focal = prefs.getFloat(key(i, m, "lens"), w.focal);
+            w.cx = prefs.getFloat(key(i, m, "cx"), w.cx);
+            w.cy = prefs.getFloat(key(i, m, "cy"), w.cy);
+            w.mirror = prefs.getBoolean(key(i, m, "mirror"), w.mirror);
+            w.height = prefs.getFloat(key(i, m, "height"), w.height);
+            w.lensPitch = prefs.getFloat(key(i, m, "pitch"), w.lensPitch);
+            w.halfWidth = prefs.getFloat(key(i, m, "width"), w.halfWidth);
+            w.guides = prefs.getBoolean(key(i, m, "guides"), w.guides);
+        }
     }
 
     private void save(int i) {
-        View2 w = views[i];
-        String k = i == 0 ? "front." : "rear.";
-        prefs.edit().putFloat(k + "fov", w.fov).putFloat(k + "tilt", w.tilt).putFloat(k + "lens", w.focal)
-                .putFloat(k + "cx", w.cx).putFloat(k + "cy", w.cy).putBoolean(k + "mirror", w.mirror)
-                .putFloat(k + "height", w.height).putFloat(k + "pitch", w.lensPitch).putFloat(k + "width", w.halfWidth)
-                .putBoolean(k + "guides", w.guides).putBoolean(k + "wide", w.wide).apply();
+        SharedPreferences.Editor e = prefs.edit().putBoolean(key(i, "wide"), wideMode[i]);
+        for (int m = 0; m < 2; m++) {
+            View2 w = sets[i][m];
+            e.putFloat(key(i, m, "fov"), w.fov).putFloat(key(i, m, "tilt"), w.tilt).putFloat(key(i, m, "lens"), w.focal)
+                    .putFloat(key(i, m, "cx"), w.cx).putFloat(key(i, m, "cy"), w.cy).putBoolean(key(i, m, "mirror"), w.mirror)
+                    .putFloat(key(i, m, "height"), w.height).putFloat(key(i, m, "pitch"), w.lensPitch)
+                    .putFloat(key(i, m, "width"), w.halfWidth).putBoolean(key(i, m, "guides"), w.guides);
+        }
+        e.apply();
     }
 
     private void changed() {
         save(current);
-        viewLabel.setText(current == 0 ? "Delantera" : "Trasera");
-        wideButton.setLabel(views[current].wide ? "Amplio" : "Enfocado");
-        wideButton.setActive(views[current].wide);
-        wideButton.setIcon(views[current].wide ? SideButton.Icon.WIDE : SideButton.Icon.FOCUS);
+        viewLabel.setText(current == 0 ? R.string.front : R.string.rear);
+        wideButton.setLabel(getString(wideMode[current] ? R.string.wide : R.string.focused));
+        wideButton.setActive(wideMode[current]);
+        wideButton.setIcon(wideMode[current] ? SideButton.Icon.WIDE : SideButton.Icon.FOCUS);
         if (settings.getVisibility() == View.VISIBLE) settings.refresh();
     }
 
     private void setWide(boolean on) {
-        views[current].wide = on;
+        wideMode[current] = on;
         changed();
     }
 
@@ -347,8 +388,7 @@ public class MainActivity extends Activity {
         if (show) settings.refresh();
     }
 
-    /** Field of view in use: the tuned one, or 35 degrees wider in wide mode. */
-    private float fovOf(View2 v) { return v.wide ? Math.min(v.fov + 35, 150) : v.fov; }
+        private float fovOf(View2 v) { return v.fov; }
 
     // --- camera --------------------------------------------------------------------------------
 
@@ -501,7 +541,7 @@ public class MainActivity extends Activity {
             st.updateTexImage();
             if (!firstFrameLogged && st.getTimestamp() != 0) { firstFrameLogged = true; Log.i(TAG, "first frame"); }
             st.getTransformMatrix(matrix);
-            View2 v = views[current];
+            View2 v = cur();
             GLES20.glUseProgram(program);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId);
